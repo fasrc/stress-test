@@ -21,6 +21,33 @@ def slurm_time_format(total_seconds: int):
 
     return f"{days}-{hours:02d}:{minutes:02d}:{secs:02d}"
 
+def parse_therm_line(line):
+    """
+    Parse a stress-ng periodic thermal line such as:
+      '... therm:  2.83  2.80  2.90 142.19 143.19 143.09   47.00  46.00'   (with temperature)
+      '... therm:  n/a   n/a   n/a  220.16 220.25 188.98 '                 (no temperature)
+      '... therm: AvGHz MnGHz MxGHz  LdA1  LdA5 LdA15  x86_pk x86_pk'      (header)
+
+    The first 6 columns are AvGHz MnGHz MxGHz LdA1 LdA5 LdA15; any columns
+    after that are temperatures. Return a list of temperatures in C
+    (empty if the line is a header or has no temperature columns).
+    """
+    tokens = line.split("therm:", 1)[1].split()
+    # header line (column names, not data)
+    if tokens and tokens[0] == "AvGHz":
+        return []
+    temps = []
+    for tok in tokens[6:]:
+        try:
+            temps.append(float(tok))
+        except ValueError:
+            # e.g. 'n/a' - not a number, ignore
+            pass
+    return temps
+
+# matches end-of-run lines such as: ' x86_pkg_temp0          43.00 C (316.15 K)'
+final_temp_re = re.compile(r"x86_pkg_temp\d*\s+(-?\d+(?:\.\d+)?)\s*C\b")
+
 def find_pairs(stressng_filename_list, gpuburn_filename_list):
     """
     Given:
@@ -132,8 +159,7 @@ except ValueError:
     parser.error("Argument -d/--date must be a valid date in YYYY-MM-DD format")    
 
 # compose path with node type and date
-folder_path = "/odyssey/stress_nodes/stress-test/" + node_type + \
-              "_node/output/" + run_date
+folder_path = "../" + node_type + "_node/output/" + run_date
 
 # -------------------------------
 # look for stress-ng errors
@@ -174,7 +200,8 @@ for filename in os.listdir(folder_path):
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
 
             # initialize variables
-            max_temp = 0
+            # None means no temperature reading was found in this file
+            max_temp = None
 
             # gather run information
             jobID, nodename, *_ = filename.split("_")
@@ -225,31 +252,27 @@ for filename in os.listdir(folder_path):
                             stressng_final_runtime.insert(n, slurm_time_format(final_runtime_sec))
 
                     # get max temperature
-                    T1 = 0
-                    T2 = 0
-                    T3 = 0
                     # temperature printed every so often
                     if "therm: " in line:
-                        last_column = line.split(" ")[-1]
-                        # check that it's not a header
-                        if(last_column != "x86_pk"):
-                            T1 = float(last_column)
-                            T2 = float(line.split(" ")[-3])
-                        # store temperatures in the list for temp. plot
-                        # this is not the summary list
-                        stressng_T1.append(T1)
-                        stressng_T2.append(T2)
-                        if(T1 > max_temp):
-                                max_temp = T1
-                        if(T2 > max_temp):
-                                max_temp = T2
+                        temps = parse_therm_line(line)
+                        if temps:
+                            # store temperatures in the list for temp. plot
+                            # this is not the summary list
+                            stressng_T1.append(temps[-1])
+                            stressng_T2.append(temps[-2] if len(temps) > 1 else temps[-1])
+                            for T in temps:
+                                if max_temp is None or T > max_temp:
+                                    max_temp = T
                     # temperature at the end of the run
-                    if "x86_pkg_temp" in line:
-                        T3 = float(line.split(" ")[-4])
-                        if(T3 > max_temp):
+                    m = final_temp_re.search(line)
+                    if m:
+                        T3 = float(m.group(1))
+                        if max_temp is None or T3 > max_temp:
                             max_temp = T3
-                if(max_temp < 0.1):
-                    stressng_max_temp.insert(n, "NA")
+                # no temperature data in this file (e.g. node has no thermal zones)
+                if max_temp is None:
+                    if debug: print("        Temperature not available")
+                    stressng_max_temp.insert(n, "not available")
                 else:
                     stressng_max_temp.insert(n, max_temp)
 
@@ -420,15 +443,15 @@ if not detail:
 # detailed summary
 else:
     print("")
-    printf("----------------------------------------------------------------------------------------------------------------\n")
-    printf("                                                 stress-ng\n")
-    printf("----------------------------------------------------------------------------------------------------------------\n")
-    printf("           Node  job ID    stress-ng       logfile                       max temp  requested     final\n")
-    printf("                           status          (root dir above)              (C)       run time      run time\n")
-    printf("----------------------------------------------------------------------------------------------------------------\n")
+    printf("---------------------------------------------------------------------------------------------------------------------\n")
+    printf("                                                   stress-ng\n")
+    printf("---------------------------------------------------------------------------------------------------------------------\n")
+    printf("           Node  job ID    stress-ng       logfile                       max temp       requested     final\n")
+    printf("                           status          (root dir above)              (C)            run time      run time\n")
+    printf("---------------------------------------------------------------------------------------------------------------------\n")
 
     for i in range(len(stressng_node)):
-        printf("%15s  %-8s  %-15s %-29s %-8s  %-12s  %-12s\n", \
+        printf("%15s  %-8s  %-15s %-29s %-13s  %-12s  %-12s\n", \
                 stressng_node[i],          \
                 stressng_jobid[i],         \
                 stressng_status[i],        \
@@ -436,7 +459,7 @@ else:
                 stressng_max_temp[i],      \
                 stressng_req_runtime[i],   \
                 stressng_final_runtime[i])
-    printf("----------------------------------------------------------------------------------------------------------------\n")
+    printf("---------------------------------------------------------------------------------------------------------------------\n")
 
     # gpu nodes
     if node_type=="gpu":
@@ -460,4 +483,3 @@ else:
                     gpuburn_max_gflops[i],     \
                     gpuburn_final_runtime[i])
         printf("-------------------------------------------------------------------------------------------------------------------------\n")
-
